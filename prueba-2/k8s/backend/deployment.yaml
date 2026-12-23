@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+spec:
+  replicas: 2
+  minReadySeconds: 3
+  selector:
+    matchLabels:
+      app: backend
+  template:
+    metadata:
+      labels:
+        app: backend
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: backend
+          image: craftech-backend:local
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: backend
+            - secretRef:
+                name: backend
+          ports:
+            - name: http
+              containerPort: 8000
+          lifecycle:
+            preStop:
+              # Dar tiempo a Traefik para retirar el endpoint antes de parar Gunicorn.
+              sleep:
+                seconds: 3
+          readinessProbe:
+            # DRF admite OPTIONS en login. Un GET devuelve 405.
+            exec:
+              command:
+                - python
+                - -c
+                - |
+                  from urllib.request import Request, urlopen
+                  request = Request("http://127.0.0.1:8000/api/users/login", method="OPTIONS")
+                  urlopen(request, timeout=2).close()
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 384Mi

@@ -1,0 +1,52 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate-job
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 180
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      initContainers:
+        - name: wait-for-db
+          image: postgres:16-alpine
+          envFrom:
+            - secretRef:
+                name: postgres
+          command:
+            - sh
+            - -c
+            - |
+              until pg_isready -h db -p 5432 -U "$POSTGRES_USER" -d "$POSTGRES_DB"; do
+                sleep 2
+              done
+          resources:
+            requests:
+              cpu: 25m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+      containers:
+        - name: migrate
+          image: craftech-backend:local
+          imagePullPolicy: IfNotPresent
+          # Conserva el ENTRYPOINT y termina al finalizar las migraciones.
+          args: ["true"]
+          envFrom:
+            - configMapRef:
+                name: backend
+            - secretRef:
+                name: backend
+          env:
+            - name: RUN_MIGRATIONS
+              value: "true"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 384Mi

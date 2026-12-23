@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend
+data:
+  SQL_ENGINE: django.db.backends.postgresql
+  SQL_DATABASE: core
+  SQL_HOST: db
+  SQL_PORT: "5432"
+  DEBUG: "0"
+  DJANGO_ALLOWED_HOSTS: "*"
+  RUN_MIGRATIONS: "false"
