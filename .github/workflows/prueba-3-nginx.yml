@@ -1,0 +1,223 @@
+name: Prueba 3 - Nginx CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'prueba-3/**'
+      - '.github/workflows/prueba-3-nginx.yml'
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Ambiente para el rollback
+        type: choice
+        options: [staging, production]
+        required: true
+      image_tag:
+        description: Tag existente en GHCR (por ejemplo, sha-a1b2c3d o v1.0.0)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# Los rollbacks y los despliegues automáticos comparten el grupo del ambiente.
+concurrency:
+  group: prueba-3-nginx-${{ inputs.environment || (github.ref == 'refs/heads/main' && 'staging' || 'production') }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}/prueba-3-nginx
+
+jobs:
+  build-staging:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Calcular nombre de imagen y tag
+        id: meta
+        run: |
+          echo "image=${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./prueba-3
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.image_tag }}
+            ${{ steps.meta.outputs.image }}:staging
+
+  promote-production:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promover la imagen del commit si existe
+        id: meta
+        run: |
+          IMAGE="${IMAGE_NAME,,}"
+          sha_tag="sha-${GITHUB_SHA::7}"
+          release_tag="${GITHUB_REF_NAME}"
+          if [[ ! $release_tag =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "Tag de release inválido para Docker." >&2
+            exit 1
+          fi
+          {
+            echo "image=$IMAGE"
+            echo "image_tag=$release_tag"
+            echo "sha_tag=$sha_tag"
+          } >> "$GITHUB_OUTPUT"
+
+          if result=$(docker buildx imagetools inspect "$IMAGE:$sha_tag" 2>&1); then
+            docker buildx imagetools create -t "$IMAGE:$release_tag" "$IMAGE:$sha_tag"
+          elif grep -Eiq 'not found|manifest[ _]unknown' <<< "$result"; then
+            echo "No existe $sha_tag en GHCR. Se construirá desde el commit del release."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$result" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        if: steps.meta.outputs.build == 'true'
+        with:
+          persist-credentials: false
+      - uses: docker/build-push-action@v6
+        if: steps.meta.outputs.build == 'true'
+        with:
+          context: ./prueba-3
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.image_tag }}
+
+  deploy-staging:
+    needs: build-staging
+    runs-on: self-hosted
+    environment:
+      name: staging
+      url: http://localhost:8081
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.build-staging.outputs.image }}
+      IMAGE_TAG: ${{ needs.build-staging.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: ./prueba-3/deploy/deploy.sh staging "$IMAGE" "$IMAGE_TAG"
+
+  # Configurar required reviewers en el Environment production para ambos jobs de producción.
+  deploy-production:
+    needs: promote-production
+    runs-on: self-hosted
+    environment:
+      name: production
+      url: http://localhost:8080
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.promote-production.outputs.image }}
+      IMAGE_TAG: ${{ needs.promote-production.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: ./prueba-3/deploy/deploy.sh production "$IMAGE" "$IMAGE_TAG"
+
+  rollback-staging:
+    if: github.event_name == 'workflow_dispatch' && inputs.environment == 'staging'
+    runs-on: self-hosted
+    environment:
+      name: staging
+      url: http://localhost:8081
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE_TAG: ${{ inputs.image_tag }}
+    steps:
+      - name: Validar tag y normalizar nombre de imagen
+        run: |
+          if [[ $IMAGE_TAG == latest || ! $IMAGE_TAG =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "Se requiere un tag válido distinto de latest." >&2
+            exit 1
+          fi
+          echo "IMAGE=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: ./prueba-3/deploy/deploy.sh staging "$IMAGE" "$IMAGE_TAG"
+
+  rollback-production:
+    if: github.event_name == 'workflow_dispatch' && inputs.environment == 'production'
+    runs-on: self-hosted
+    environment:
+      name: production
+      url: http://localhost:8080
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE_TAG: ${{ inputs.image_tag }}
+    steps:
+      - name: Validar tag y normalizar nombre de imagen
+        run: |
+          if [[ $IMAGE_TAG == latest || ! $IMAGE_TAG =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "Se requiere un tag válido distinto de latest." >&2
+            exit 1
+          fi
+          echo "IMAGE=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: ./prueba-3/deploy/deploy.sh production "$IMAGE" "$IMAGE_TAG"
