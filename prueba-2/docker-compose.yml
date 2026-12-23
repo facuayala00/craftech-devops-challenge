@@ -1,0 +1,45 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-core}
+      POSTGRES_USER: ${POSTGRES_USER:-craftech}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev-password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-craftech}", "-d", "${POSTGRES_DB:-core}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks: [app-network]
+
+  backend:
+    build: ./backend
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SECRET_KEY: ${SECRET_KEY:-dev-only-change-me}
+      DEBUG: "${DEBUG:-1}"
+      DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:-*}"
+      SQL_ENGINE: ${SQL_ENGINE:-django.db.backends.postgresql}
+      SQL_DATABASE: ${POSTGRES_DB:-core}
+      SQL_USER: ${POSTGRES_USER:-craftech}
+      SQL_PASSWORD: ${POSTGRES_PASSWORD:-dev-password}
+      SQL_HOST: db
+      SQL_PORT: "5432"
+      RUN_MIGRATIONS: "${RUN_MIGRATIONS:-true}"
+    networks: [app-network]
+
+  frontend:
+    build: ./frontend
+    depends_on: [backend]
+    ports: ["3000:80"]
+    networks: [app-network]
+
+networks:
+  app-network:
+
+volumes:
+  postgres_data:
