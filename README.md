@@ -120,7 +120,7 @@ docker compose up --build --wait
 #### Estructura de manifests (`prueba-2/k8s/`) y por qué se organizó así
 
 - [`kind-config.yaml`](prueba-2/k8s/kind-config.yaml) y [`namespace.yaml`](prueba-2/k8s/namespace.yaml): clúster reproducible con imagen de nodo fijada por digest y aislamiento en el namespace `craftech`.
-- [`traefik/`](prueba-2/k8s/traefik/): Ingress Controller **Traefik `v3.8.3`** declarativo sin Helm, corriendo como usuario no-root (`65532`), `readOnlyRootFilesystem: true`, `capabilities: drop: [ALL]` y RBAC acotado al namespace `craftech`. Se descartó `kubernetes/ingress-nginx` por su retiro oficial en marzo de 2026; se mantiene el objeto `Ingress` porque la consigna lo solicita explícitamente, señalando **Gateway API** como evolución estándar.
+- [`traefik/`](prueba-2/k8s/traefik/): Ingress Controller **Traefik `v3.8.3`** declarativo sin Helm, corriendo como usuario no-root (`65532`), `readOnlyRootFilesystem: true`, `capabilities: drop: [ALL]`, con un `Role` acotado al namespace `craftech` (incluyendo lectura de `Secret` solo en ese namespace para TLS) y un `ClusterRole` mínimo de solo lectura para `nodes` e `ingressclasses`. Se descartó `kubernetes/ingress-nginx` por su retiro oficial en marzo de 2026; se mantiene el objeto `Ingress` porque la consigna lo solicita explícitamente, señalando **Gateway API** como evolución estándar.
 - [`postgres/`](prueba-2/k8s/postgres/): 1 réplica con `strategy: Recreate` (evita doble escritura sobre el mismo volumen), `PVC` de `1Gi` con `subPath: pgdata`, probes `pg_isready` y `Service` `db:5432`.
 - [`backend/`](prueba-2/k8s/backend/): `Deployment` de **2 réplicas** (`RUN_MIGRATIONS=false`, `DEBUG=0`, `minReadySeconds: 3`, `preStop: sleep: 3`) + **`migrate-job.yaml`** dedicado con `initContainer` esperando a Postgres, `RUN_MIGRATIONS=true` y `args: ["true"]`. Separar migraciones en un `Job` evita *race conditions* cuando escalan múltiples réplicas.
 - [`frontend/`](prueba-2/k8s/frontend/), [`ingress.yaml`](prueba-2/k8s/ingress.yaml) y [`kustomization.yaml`](prueba-2/k8s/kustomization.yaml): 2 réplicas de Nginx sirviendo la SPA sin rebuild (gracias a `API_SERVER = '/api/'`), `Ingress` enrutando `/api` → `backend:8000` y `/` → `frontend:80`, y un `kustomization.yaml` raíz para aplicar todo con `kubectl apply -k`.
@@ -130,7 +130,7 @@ docker compose up --build --wait
 Los archivos `postgres/secret.yaml` y `backend/secret.yaml` contienen únicamente valores de demo local y **nunca** deben versionarse con credenciales reales en producción (en Kubernetes `Secret` usa codificación Base64, no cifrado de extremo a extremo por defecto). En un entorno productivo real:
 1. Los valores no sensibles (`SQL_HOST`, `DEBUG`, `RUN_MIGRATIONS`) permanecen en `ConfigMap`.
 2. Las credenciales (`SECRET_KEY`, `SQL_PASSWORD`) se almacenan en **AWS Secrets Manager** (o HashiCorp Vault) con rotación automática y cifrado KMS.
-3. El clúster los sincroniza en memoria mediante **External Secrets Operator** (autenticado con **IRSA / Pod Identity** en EKS, sin credenciales estáticas) y se habilita cifrado en reposo de `etcd` con KMS.
+3. El clúster sincroniza esos valores desde Secrets Manager como objetos `Secret` de Kubernetes mediante **External Secrets Operator** (autenticado con **IRSA / Pod Identity** en EKS, sin credenciales estáticas) y se habilita cifrado en reposo de `etcd` con KMS. Si además se requiere evitar la persistencia de secretos en `etcd`, se puede usar **Secrets Store CSI Driver** para montarlos únicamente en memoria (`tmpfs`) dentro de los Pods.
 
 ### 3. Instrucciones para desplegar en la nube (AWS)
 
@@ -163,8 +163,15 @@ El despliegue productivo recomendado reutiliza exactamente las mismas imágenes 
      --overrides '{"containerOverrides":[{"name":"backend","command":["true"],"environment":[{"name":"RUN_MIGRATIONS","value":"true"}]}]}' \
      --network-configuration "awsvpcConfiguration={subnets=[subnet-app-a,subnet-app-b],securityGroups=[sg-backend],assignPublicIp=DISABLED}"
    ```
-4. **Servicios en ECS Fargate + ALB:** crear el servicio `backend` (`desiredCount: 2`, `RUN_MIGRATIONS=false`, `DEBUG=0`, `DJANGO_ALLOWED_HOSTS=<tu-dominio>`) y asociarlo al Target Group `/api/*` del **ALB** en subredes públicas. El frontend estático (`prueba-2/frontend/build`) puede servirse desde **S3 + CloudFront** (opción más económica y distribuida, como en Prueba 1) o como servicio `frontend` en Fargate detrás de la regla por defecto `/*` del ALB.
-5. **Alternativa simple para demo/dev:** en una única instancia **EC2 Ubuntu** con Docker instalado, clonar el repositorio, crear `prueba-2/.env` con credenciales seguras, restringir Security Groups (solo `80`/`443` detrás de un proxy TLS como Caddy/Nginx) y levantar con `docker compose up -d`.
+4. **Servicios en ECS Fargate + ALB (y frontend en S3 + CloudFront):**
+   - Crear el servicio `backend` (`desiredCount: 2`, `RUN_MIGRATIONS=false`, `DEBUG=0`, `DJANGO_ALLOWED_HOSTS=<tu-dominio>`) detrás del Target Group `/api/*` del **ALB** (TLS termina en el ALB y reenvía en `HTTP :8000`). **Nota sobre health checks del ALB:** el ALB ejecuta `GET` usando la IP privada del target en el header `Host`, mientras DRF devuelve `405` a `GET` en `/api/users/login` y Django rechazaría una IP no listada en `ALLOWED_HOSTS` con `400`; para producción se debe exponer un endpoint dedicado `/health` (con middleware/excepción de `ALLOWED_HOSTS` para la IP del target) en lugar de mantener `*`.
+   - **Frontend recomendado en S3 + CloudFront (como en Prueba 1):** compilar el bundle estático y subirlo al bucket privado detrás de CloudFront (configurando respuestas de error personalizadas `403`/`404` → `/index.html` con HTTP `200` para soportar rutas SPA como `/app/dashboard/default`):
+     ```bash
+     cd prueba-2/frontend && npm ci && npm run build
+     aws s3 sync build/ s3://<tu-bucket-frontend> --delete
+     ```
+   - **Alternativa contenedor `frontend` en Fargate:** como [`nginx.conf`](prueba-2/frontend/nginx.conf) define `proxy_pass http://backend:8000;`, requiere habilitar **ECS Service Connect** (o AWS Cloud Map) exponiendo el servicio `backend` bajo ese nombre DNS para que Nginx resuelva el upstream al arrancar.
+5. **Alternativa simple para demo/dev:** en una única instancia **EC2 Ubuntu** con Docker instalado, clonar el repositorio, crear `prueba-2/.env` con `DEBUG=0`, `DJANGO_ALLOWED_HOSTS=<tu-dominio>` y credenciales seguras, restringir Security Groups (solo `80`/`443` detrás de un proxy TLS como Caddy/Nginx) y levantar con `docker compose up -d`.
 
 ### 4. Justificación de decisiones en Prueba 2
 
@@ -174,7 +181,7 @@ El despliegue productivo recomendado reutiliza exactamente las mismas imágenes 
 | Reemplazar `runserver` por `gunicorn==21.2.0` + `exec "$@"` | Obligatorio | Servidor WSGI apto para producción con múltiples workers y apagado limpio. |
 | Carga condicional de `initial_data.json` + `sequence_reset_sql` dentro de `transaction.atomic()` | Obligatorio (bug real) | El fixture inserta `"pk": 1` explícito; sin esto, cada reinicio sobreescribe cambios al usuario `1` y desincroniza la secuencia de PostgreSQL causando `IntegrityError` al registrar el primer usuario nuevo. |
 | Unificar en [`prueba-2/docker-compose.yml`](prueba-2/docker-compose.yml) y eliminar `backend/docker-compose.yml` + `backend/.env.postgres` | Obligatorio + seguridad | Elimina Postgres 12 (EOL), evita exponer `:5432` al host y remueve credenciales versionadas. |
-| Cambiar `API_SERVER` a `'/api/'` (1 línea en [`constant.js`](prueba-2/frontend/src/config/constant.js)) + Nginx reverse proxy | Criterio DevOps | La misma imagen del frontend funciona sin rebuild en Docker Compose, Kubernetes (`Ingress`) y AWS, evita CORS (mismo origen) y no expone el backend al host. |
+| Cambiar `API_SERVER` a `'/api/'` (1 línea en [`constant.js`](prueba-2/frontend/src/config/constant.js)) + Nginx reverse proxy | Criterio DevOps | La misma imagen del frontend funciona sin rebuild en Docker Compose, Kubernetes (`Ingress`) y ECS con Service Connect (o sirviendo el bundle en S3 + CloudFront detrás del mismo dominio), evita CORS (mismo origen) y no expone el backend al host. |
 | Multi-stage builds (`python:3.10-slim` + wheels de `psycopg2` con `--mount=type=bind`, `node:20-alpine` → `nginx:1.27.5-alpine`) + usuario no-root + `server_tokens off` | Criterio DevOps | Sin compiladores (`gcc`/`build-essential`) ni Node en runtime, imagen backend reducida de `301 MB` a `277 MB`, menor privilegio (`appuser` UID 1000) y ocultamiento de versión de Nginx. |
 | Healthcheck HTTP (`OPTIONS /api/users/login`) en Compose y `readinessProbe` en K8s | Criterio DevOps | Elimina la ventana de `502` al arrancar; se usa `OPTIONS` (en vez de `GET`, que devuelve `405` en DRF) para comprobar que Gunicorn y Django atienden peticiones sin agregar endpoints al código de negocio. |
 | Flag `RUN_MIGRATIONS=true/false` | Portabilidad Compose → K8s/ECS | Permite reutilizar la misma imagen en Compose (1 réplica) y en Kubernetes/ECS (2+ réplicas con `Job`/Task de migración separado). |
@@ -197,13 +204,16 @@ flowchart LR
     F --> G{"Aprobación manual<br/>Environment: production"}
     G -->|Aprobado| H["deploy-production<br/>(self-hosted :8080)"]
 
-    I["workflow_dispatch<br/>(env + image_tag)"] --> J["rollback-staging /<br/>rollback-production"]
+    I["workflow_dispatch<br/>(env + image_tag)"] --> J1["rollback-staging<br/>(self-hosted :8081)"]
+    I --> G2{"Aprobación manual<br/>Environment: production"}
+    G2 -->|Aprobado| J2["rollback-production<br/>(self-hosted :8080)"]
 
     D --> K{"Healthcheck +<br/>Smoke test (/ y /healthz)"}
     H --> K
-    J --> K
+    J1 --> K
+    J2 --> K
     K -->|OK| L["Actualiza current_tag<br/>y previous_tag"]
-    K -->|Falla| M["Rollback automático<br/>al previous_tag + exit 1"]
+    K -->|Falla| M["Rollback automático al último<br/>tag sano (current_tag) + exit 1"]
 ```
 
 ### Cómo funciona cada parte
@@ -214,7 +224,7 @@ flowchart LR
    - **Push de tag `v*.*.*`** (ej. `v1.0.0`): aplica ***build once, deploy many*** — `promote-production` verifica si `sha-<7>` existe en GHCR y lo re-etiqueta a `vX.Y.Z` con `docker buildx imagetools create` **sin recompilar** *(con fallback de build solo si ese commit no tocó `prueba-3/`)*. Luego pausa esperando **aprobación manual** en el GitHub Environment `production` y despliega en **`production`** (`http://localhost:8080`).
    - Ambos ambientes conviven aislados en el mismo host mediante proyectos Docker Compose independientes (`craftech-nginx-staging` y `craftech-nginx-production`) usando [`prueba-3/deploy/docker-compose.yml`](prueba-3/deploy/docker-compose.yml) con bind en `127.0.0.1`.
 3. **Rollback automático y manual:**
-   - **Automático ([`prueba-3/deploy/deploy.sh`](prueba-3/deploy/deploy.sh)):** persiste `current_tag` y `previous_tag` en `~/craftech-deploy/<env>/`. Tras recrear el contenedor, valida tanto el estado `healthy` de Docker como `curl` contra `/healthz` y `/`. Si falla, revierte automáticamente a `previous_tag` y devuelve `exit 1` para marcar el run como fallido. Maneja de forma segura el **primer despliegue** donde aún no existe `previous_tag` bajo `set -euo pipefail`.
+   - **Automático ([`prueba-3/deploy/deploy.sh`](prueba-3/deploy/deploy.sh)):** persiste `current_tag` (última versión verificada) y `previous_tag` (referencia histórica para rollbacks manuales) en `~/craftech-deploy/<env>/`. Antes de desplegar un tag nuevo lee `current_tag` en memoria; tras recrear el contenedor valida tanto el estado `healthy` de Docker como `curl` contra `/healthz` y `/`. Si falla, revierte automáticamente a ese último `current_tag` sano y devuelve `exit 1` para marcar el run como fallido. Maneja de forma segura el **primer despliegue** (cuando aún no existe `current_tag`) bajo `set -euo pipefail`, limpiando el contenedor fallido.
    - **Manual (`workflow_dispatch`):** permite revertir `staging` o `production` a cualquier tag inmutable anterior (`sha-...` o `vX.Y.Z`), validando el tag con regex y rechazando `latest`. El rollback de producción también pasa por la aprobación manual del Environment `production`.
 
 ### Evidencia de ejecuciones reales en GitHub Actions
@@ -231,27 +241,36 @@ flowchart LR
 
 1. **En GitHub (repositorio público):**
    - Ir a **Settings → Environments**, crear `production` y agregar tu usuario en **Required reviewers**.
-   - En **Settings → Actions → General**, mantener activa la aprobación obligatoria para contributors externos en forks.
+   - En **Settings → Actions → General → Fork pull request workflows from outside collaborators**, seleccionar **Require approval for all outside collaborators** (`all_external_contributors`).
 2. **Registrar el self-hosted runner** en tu host Linux / WSL2 (fuera del repositorio, por ejemplo `~/actions-runner/`):
-   - Seguir **Settings → Actions → Runners → New self-hosted runner**, configurar con `./config.sh` y ejecutar `./run.sh` (asegurando que el usuario pertenezca al grupo `docker`).
+   - Seguir **Settings → Actions → Runners → New self-hosted runner**, configurar con `./config.sh` y ejecutar `./run.sh` solo durante las pruebas (apagarlo al finalizar).
 3. **Probar el flujo completo:**
    ```bash
    # 1. Cambio en staging (:8081) sin afectar production
    git push origin main
 
-   # 2. Promoción a production (:8080) con aprobación manual en GitHub Actions
-   git tag -a v1.0.0 -m "Release v1.0.0"
-   git push origin v1.0.0
+   # 2. Esperar a que el run de staging termine en verde (garantiza que sha-<7> exista
+   #    en GHCR y sea promovido sin rebuild) antes de crear y pushear el tag de release
+   git tag -a v1.1.0 -m "Release v1.1.0"
+   git push origin v1.1.0
 
    # 3. Rollback manual: desde GitHub Actions -> Prueba 3 - Nginx CI/CD -> Run workflow
    #    Elegir environment (staging o production) y un tag inmutable previo (ej. sha-fb6781d)
+   ```
+4. **Prueba local opcional de `deploy.sh` sin configurar runner ni GHCR:**
+   ```bash
+   docker build -t local/prueba-3-nginx:sha-0000001 prueba-3
+   DEPLOY_STATE_DIR=/tmp/craftech-test ./prueba-3/deploy/deploy.sh staging local/prueba-3-nginx sha-0000001 --skip-pull
    ```
 
 ### Justificación de herramientas, seguridad y limitaciones
 
 - **GitHub Actions + GHCR + Docker Compose:** integración nativa sin infraestructura adicional de CI, autenticación sin secretos estáticos mediante `GITHUB_TOKEN`, y despliegue liviano y reproducible en un único host.
-- **Seguridad del self-hosted runner en repo público:** el workflow **nunca** se dispara en `pull_request` ni `pull_request_target`; el build corre aislado en runners efímeros de GitHub (`ubuntu-latest`); los jobs `self-hosted` usan `persist-credentials: false`, validan los inputs por `env:` (sin interpolación directa en `run:`) y solo ejecutan `docker pull` + `deploy.sh`.
-- **Limitación conocida:** al correr el `self-hosted` runner en WSL2 local, los despliegues dependen de que el equipo y el proceso del runner estén encendidos. En producción, el despliegue apuntaría a un servicio administrado (ECS/EKS) o a un servidor dedicado mediante OIDC sin exponer una estación de trabajo personal.
+- **Seguridad del self-hosted runner en repo público:** un fork puede proponer su propio archivo de workflow con `runs-on: self-hosted`, por lo que omitir `pull_request` en nuestro workflow no basta por sí solo. La barrera principal es exigir aprobación manual en GitHub para **todos los colaboradores externos** (`all_external_contributors`) y mantener el runner apagado fuera de demos. Como capas adicionales: nuestro workflow nunca se dispara en `pull_request`/`pull_request_target`, el build corre aislado en `ubuntu-latest`, y los jobs `self-hosted` usan `persist-credentials: false`, validan inputs por `env:` y solo ejecutan `docker pull` + `deploy.sh`.
+- **Limitaciones conocidas:**
+  - Al correr el `self-hosted` runner en WSL2 local, los despliegues dependen de que el equipo y el runner estén encendidos (y pertenecer al grupo `docker` equivale a privilegios de root en el host). En producción se desplegaría hacia un servicio administrado (ECS/EKS) mediante OIDC.
+  - `deploy-production` y `rollback-production` comparten grupo de concurrencia para evitar despliegues simultáneos; si un release queda esperando aprobación en `production`, debe rechazarse/cancelarse antes de ejecutar un rollback manual sobre producción.
+  - Si se re-despliega exactamente el mismo tag que ya está activo (`current_tag`) y falla, no existe un tag distinto para rollback automático.
 
 ---
 
@@ -261,9 +280,10 @@ Siguiendo la consigna, detallo con transparencia cómo utilicé herramientas de 
 
 ### 1. Herramientas, modelos y MCPs utilizados
 - **Interfaz:** T3 Code corriendo sobre WSL2 (`Ubuntu 24.04`).
-- **Metodología anti-sesgo (separación de roles):**
-  - **Planificación, repaso conceptual y auditoría:** **Gemini (`gemini-4-neon`)** (y una primera iteración de planificación previa con **Claude** que luego audité contra el código real del skeleton antes de ejecutar nada).
-  - **Ejecución de código, manifests, scripts y diagrama:** **Codex (`gpt-6.3-astra`)**, delegando por fase de forma secuencial para revisar cada bloque antes de pasar al siguiente.
+- **Metodología anti-sesgo (separación de roles entre 3 familias de modelos):**
+  - **Planificación, repaso conceptual y auditoría por fase:** **Gemini (`gemini-4-neon`)**, partiendo de una propuesta inicial generada con **Claude** que fue auditada contra el skeleton real antes de ejecutar nada.
+  - **Ejecución de código, manifests, scripts y diagrama:** **Codex (`gpt-6.3-astra`)**, delegando por fase de forma secuencial para revisar cada bloque antes de avanzar.
+  - **Auditoría final independiente (solo lectura):** **Claude (`claude-opus-5-6`, `effort: high`)** actuando como evaluador técnico sobre el repositorio completo, cuyos hallazgos fueron contrastados uno a uno con Gemini antes de aplicar correcciones.
 - **MCP utilizado:** servidor MCP **`t3-code`** (`orchestrator_capabilities` y `delegate_task`) para orquestar la delegación entre modelos en el workspace compartido sin perder control de commits ni mezclar roles.
 
 ### 2. Síntesis de prompts iterativos
@@ -275,15 +295,16 @@ Trabajé de forma secuencial en 5 fases con el mismo patrón:
 
 ### 3. Qué revisé, qué corregí y qué decidí yo
 - **Alcance e higiene del repositorio:** decidí completar los 3 desafíos adicionales pese a postular a Junior/Trainee para diferenciar la entrega, y mantener todos mis apuntes internos (plan, bitácora, `.drawio` editable) fuera del repositorio público.
-- **Errores y mejoras detectadas antes o durante la auditoría:**
-  - *Prueba 2 (Docker Compose):* detecté en el skeleton `flush --no-input`, `makemigrations core`, el loop con `nc`, credenciales en `.env.postgres` y el riesgo de `IntegrityError` por `"pk": 1` en `initial_data.json` (resuelto con carga condicional + `sequence_reset_sql`). Tras la primera pasada, incorporé un healthcheck HTTP `OPTIONS` en `backend` para eliminar un `502` transitorio al iniciar y `server_tokens off` para ocultar la versión de Nginx.
-  - *Prueba 2 (Kubernetes):* descarté `kubernetes/ingress-nginx` (archivado oficialmente en marzo 2026) a favor de **Traefik v3**; verifiqué que `httpGet` en el backend falla con `405` en DRF (usando `OPTIONS` para readiness y TCP para liveness) y validé la idempotencia del `Job` de migraciones.
-  - *Prueba 3 (CI/CD):* exigí manejar el primer despliegue sin `previous_tag` bajo `set -euo pipefail`, validé el comportamiento de `paths` junto con `tags` en GitHub Actions y ubiqué las capturas en `docs/images/prueba-3/` (fuera de `prueba-3/`) para no disparar despliegues al actualizar documentación.
-  - *Prueba 1 (AWS):* comparé críticamente un diseño propio que había hecho en 2025 (corrigiendo el uso erróneo de API Gateway para salida a microservicios externos por 2 NAT Gateways + IGW, agregando subnets públicas, sacando Auto Scaling del plano de datos HTTP, corrigiendo el acceso a RDS Multi-AZ vía endpoint DNS y sumando VPC Gateway Endpoint para DynamoDB). Además pedí simplificar el diagrama generado por la IA quitando el bloque lateral de WAF/Secrets Manager/CloudWatch para mantenerlo legible y dejarlos como mejoras explícitas para producción.
+- **Hallazgos señalados por las auditorías, validados y resueltos con criterio propio:**
+  - *Prueba 2 (Docker Compose):* a partir del diagnóstico inicial del skeleton (que señaló `flush --no-input`, `makemigrations core`, el loop con `nc`, `.env.postgres` y el riesgo de `IntegrityError` por `"pk": 1` en `initial_data.json`), decidí resolver la inicialización con carga condicional + `sequence_reset_sql` dentro de una transacción, usar multi-stage wheels para `psycopg2` y cambiar `API_SERVER` a `'/api/'`. Tras la primera pasada, pedí una segunda pasada para agregar el healthcheck HTTP `OPTIONS` (eliminando el `502` transitorio al arrancar) y `server_tokens off`.
+  - *Prueba 2 (Kubernetes):* ante el retiro oficial de `kubernetes/ingress-nginx` (marzo 2026) señalado en la auditoría inicial, elegí **Traefik v3**; verifiqué por qué `httpGet` devuelve `405` en DRF (usando `OPTIONS` para readiness y TCP para liveness) y cómo `up.sh` mantiene idempotente el `Job` de migraciones.
+  - *Prueba 3 (CI/CD):* exigí manejar el primer despliegue sin `current_tag` bajo `set -euo pipefail`, validé la interacción de `paths` + `tags` en GitHub Actions y ubiqué las capturas en `docs/images/prueba-3/` (fuera de `prueba-3/`) para no disparar despliegues al actualizar docs.
+  - *Prueba 1 (AWS):* contrasté la nueva propuesta contra un diseño propio de 2025 (corrigiendo el uso erróneo de API Gateway para egress por 2 NAT Gateways + IGW, agregando subnets públicas, sacando Auto Scaling del plano de datos HTTP, corrigiendo el acceso a RDS Multi-AZ vía endpoint DNS y sumando VPC Gateway Endpoint para DynamoDB). Además decidí simplificar el diagrama quitando el bloque lateral de WAF/Secrets Manager/CloudWatch para mantenerlo legible y dejarlos como mejoras de producción.
+  - *Auditoría cruzada final (Claude Opus 5.6 + verificación Gemini):* corrigió imprecisiones del README (rollback automático vía `current_tag`, diferencia entre External Secrets Operator y Secrets Store CSI Driver, detalles de health checks del ALB y Service Connect en AWS, actualización de fechas EOL a Django `5.2 LTS`), ajustó las flechas `ALB → ECS` del diagrama a `HTTP :8000` y llevó la política de forks en GitHub a `all_external_contributors`.
 - **Verificación manual y commits atómicos:** probé los entornos en vivo desde WSL2 y Windows, aprobé manualmente el despliegue `v1.0.0` en GitHub Actions, ejecuté el rollback por `workflow_dispatch` y organicé todo el historial en commits atómicos siguiendo Conventional Commits.
 
 ### 4. Conceptos subyacentes aplicados
-- **Redes y Cloud (AWS):** VPC, segmentación CIDR (`/16`, `/24`), subnets públicas/privadas, IGW, NAT Gateway (alta disponibilidad por AZ), ALB (capa 7), CloudFront + ACM + S3 OAC, RDS Multi-AZ (failover sincrónico), DynamoDB On-Demand + VPC Gateway Endpoint, costos fijos vs. variables y trade-offs de disponibilidad vs. presupuesto.
+- **Redes y Cloud (AWS):** VPC, segmentación CIDR (`/16`, `/24`), subnets públicas/privadas, IGW, NAT Gateway (alta disponibilidad por AZ), ALB (capa 7), CloudFront + ACM + S3 OAC, RDS Multi-AZ (replicación sincrónica con failover automático), DynamoDB On-Demand + VPC Gateway Endpoint, costos fijos vs. variables y trade-offs de disponibilidad vs. presupuesto.
 - **Contenedores y Orquestación:** multi-stage builds, caché de capas y BuildKit `--mount=type=bind`, ejecución no-root, PID 1 + `exec "$@"`, Nginx como servidor SPA + reverse proxy, healthchecks de aplicación, y objetos Kubernetes (`Namespace`, `Deployment`, `Service`, `Ingress`/`IngressClass`, `ConfigMap`, `Secret`, `PVC`, `Job`, probes, `preStop` y RBAC por namespace).
 - **CI/CD:** separación CI/CD, artefactos inmutables (`sha-<7>`, `vX.Y.Z`), *build once, deploy many* con `imagetools`, aislamiento multi-ambiente, approval gates con GitHub Environments, rollback automático/manual y endurecimiento de `self-hosted` runners en repositorios públicos.
 
@@ -291,8 +312,8 @@ Trabajé de forma secuencial en 5 fases con el mismo patrón:
 
 ## Deuda técnica conocida y mejoras futuras
 
-- **EOL de runtimes en `prueba-2`:** Django `4.0.1` y Python `3.10` están fuera de soporte oficial; se mantuvieron para no reescribir la aplicación del challenge. En un proyecto real se planificaría la migración a Django 4.2/5.x LTS y Python 3.12+.
+- **EOL de runtimes e imágenes base:** Django `4.0.1` y Python `3.10` están fuera de soporte oficial y se mantuvieron por compatibilidad con el código base del challenge (migración recomendada a **Django 5.2 LTS** y **Python 3.12+**). Asimismo, `node:20-alpine` (usado solo en la etapa de build por compatibilidad con `react-scripts 5`) venció en abril 2026 y `nginx:1.27.5-alpine` (rama mainline) en junio 2025; en producción se actualizarían a ramas LTS/estables vigentes.
 - **Vulnerabilidades heredadas en `prueba-2/frontend`:** `npm ci` reporta 103 vulnerabilidades (13 críticas) propias del skeleton (`react: 17.0.1`, `react-scripts: 5.0.0`, `sass: 1.32.8`). Se conservaron sin modificar dependencias para no romper compatibilidad; en producción se migraría a Vite + React 18/19.
-- **Endpoint `/health` dedicado en Django:** permitiría usar probes `httpGet` nativas en Kubernetes y Docker sin invocar Python con `OPTIONS`.
+- **Endpoint `/health` dedicado en Django:** permitiría usar probes `httpGet` nativas en Kubernetes/ALB/Docker sin invocar Python con `OPTIONS` ni depender de `ALLOWED_HOSTS=*`.
 - **Hardening adicional en Kubernetes:** agregar TLS (`cert-manager`), `NetworkPolicy` (restringiendo acceso a `db:5432` solo desde `backend`), `HorizontalPodAutoscaler` y migrar de `Ingress` a **Gateway API**.
-- **CI/CD y seguridad continua:** incorporar escaneo de vulnerabilidades de imágenes con **Trivy**, ejecución automática de `pytest`/linters en CI, actualización de GitHub Actions que muestran advertencia de Node 20 → Node 24 (`docker/login-action`, `docker/setup-buildx-action`), y provisión de la arquitectura de Prueba 1 mediante **Terraform** (IaC).
+- **CI/CD y seguridad continua:** incorporar escaneo de vulnerabilidades de imágenes con **Trivy**, ejecución automática de `pytest`/linters en CI, fijar GitHub Actions por commit SHA inmutable (actualizando `docker/login-action` y `docker/setup-buildx-action` para eliminar la advertencia de Node 20 → Node 24), y provisión de la arquitectura de Prueba 1 mediante **Terraform** (IaC).
