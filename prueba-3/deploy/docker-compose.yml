@@ -1,0 +1,8 @@
+services:
+  nginx:
+    image: "${IMAGE:?IMAGE required}:${IMAGE_TAG:?IMAGE_TAG required}"
+    ports:
+      - "127.0.0.1:${HOST_PORT:?HOST_PORT required}:80"
+    restart: unless-stopped
+    labels:
+      - "craftech.env=${DEPLOY_ENV:?DEPLOY_ENV required}"
